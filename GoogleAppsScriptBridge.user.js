@@ -426,24 +426,27 @@
     // =========================================================================
     // מודול 2: הורדת קבצים (Download & Extract)
     // =========================================================================
-    let dlOverlay, dlFileList = [], isDownloading = false;
+    let dlOverlay, dlFileList = [], isDownloading = false, isCancelled = false;
 
     const visible = el => { if (!el) return false; return (el.offsetWidth > 0 || el.offsetHeight > 0); };
     const extractName = el => { const raw = clean(el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || el.textContent); const matches = [...raw.matchAll(/([^\n]+?\.(?:gs|html|json))(?=\n|$)/ig)]; return matches.length === 1 ? safe(matches[0][1]) : ''; };
 
     const discoverFiles = (overlay) => {
         const result = new Map();
-        const candidates = document.querySelectorAll('[role="treeitem"], div[title], span[title], .as-file-list-item');
-        const pool = candidates.length > 0 ? candidates : document.querySelectorAll('*');
-        for (const el of pool) {
-            if (overlay && overlay.contains(el)) continue;
-            if (!visible(el)) continue;
-            const name = extractName(el);
-            if (!name) continue;
-            const score = el.offsetWidth * el.offsetHeight;
-            const old = result.get(name);
-            if (!old || score < old.score) result.set(name, { el, score });
-        }
+        const collect = (pool) => {
+            for (const rawEl of pool) {
+                if (overlay && overlay.contains(rawEl)) continue;
+                if (!visible(rawEl)) continue;
+                const name = extractName(rawEl);
+                if (!name) continue;
+                const el = rawEl.closest('[role="option"], [role="treeitem"]') || rawEl;
+                const score = el.offsetWidth * el.offsetHeight;
+                const old = result.get(name);
+                if (!old || score < old.score) result.set(name, { el, score });
+            }
+        };
+        collect(document.querySelectorAll('[role="listbox"] [role="option"], [role="option"], [role="treeitem"], li[title], div[title], span[title], .as-file-list-item'));
+        if (result.size === 0) collect(document.querySelectorAll('*'));
         return [...result].map(([name, x]) => ({ name, el: x.el, status: '', selected: true }));
     };
 
@@ -468,12 +471,15 @@
     };
 
     const activateFile = async (f, overlay) => {
+        if (isCancelled || (overlay && !overlay.isConnected)) return;
+        try { f.el.scrollIntoView({ block: 'nearest' }); } catch (_) {}
         const r = f.el.getBoundingClientRect();
         const x = Math.max(0, Math.min(innerWidth - 1, r.left + r.width / 2));
         const y = Math.max(0, Math.min(innerHeight - 1, r.top + r.height / 2));
         const hit = document.elementFromPoint(x, y) || f.el;
         const candidates = [hit, f.el, hit.parentElement, f.el.parentElement].filter(e => e && (!overlay || !overlay.contains(e)));
         for (const e of candidates) {
+            if (isCancelled || (overlay && !overlay.isConnected)) return;
             try {
                 e.scrollIntoView({ block: 'nearest' }); e.focus?.();
                 for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) e.dispatchEvent(new MouseEvent(type, { view: window, bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 }));
@@ -485,10 +491,12 @@
     const waitForContent = async (name, beforeSignature, overlay) => {
         let last = null, stable = 0;
         for (let attempt = 1; attempt <= 20; attempt++) {
+            if (isCancelled || (overlay && !overlay.isConnected)) return null;
             await sleep(attempt === 1 ? 400 : 200);
+            if (isCancelled || (overlay && !overlay.isConnected)) return null;
             const current = readMonaco(name);
             if (current) {
-                const sig = current.uri + '|' + current.value.length;
+                const sig = current.uri + '|' + current.value.length + '|' + current.value.slice(0, 64);
                 if (!beforeSignature || sig !== beforeSignature) {
                     if (last && current.value === last.value) stable++; else stable = 0;
                     last = current;
@@ -510,7 +518,7 @@
     async function openDownloadModal() {
         if (dlOverlay) dlOverlay.remove();
         dlOverlay = createOverlay();
-        isDownloading = false;
+        isDownloading = false; isCancelled = false;
 
         const modal = document.createElement('div');
         modal.style.cssText = `
@@ -522,7 +530,8 @@
         const closeBtn = document.createElement('button');
         closeBtn.appendChild(createSVG(icons.x, "20", "20", "#5f6368"));
         closeBtn.style.cssText = 'position: absolute; top: 16px; right: 16px; background: none; border: none; cursor: pointer; padding: 4px; border-radius: 50%; z-index: 10;';
-        closeBtn.onclick = () => { if(!isDownloading) dlOverlay.remove(); };
+        const cancelDownload = () => { isCancelled = true; isDownloading = false; dlOverlay.remove(); };
+        closeBtn.onclick = cancelDownload;
         modal.appendChild(closeBtn);
 
         const header = document.createElement('div');
@@ -599,7 +608,7 @@
         }
 
         cbAll.onchange = (e) => { dlFileList.forEach(f => f.selected = e.target.checked); renderDownloadList(); };
-        btnCancel.onclick = () => { if(!isDownloading) dlOverlay.remove(); };
+        btnCancel.onclick = cancelDownload;
 
         renderDownloadList();
 
@@ -607,21 +616,25 @@
             const selected = dlFileList.filter(f => f.selected);
             if(selected.length === 0 || isDownloading) return;
 
-            isDownloading = true; btnStart.disabled = true; btnCancel.disabled = true; closeBtn.style.display = 'none'; formatSelect.disabled = true; cbAll.disabled = true;
+            isDownloading = true; isCancelled = false;
+            btnStart.disabled = true; formatSelect.disabled = true; cbAll.disabled = true;
             btnStart.textContent = 'מוריד...';
 
             const format = formatSelect.value;
-            dlOverlay.style.opacity = '0.7';
 
             for (let i = 0; i < selected.length; i++) {
+                if (isCancelled || !dlOverlay.isConnected) return;
                 const f = selected[i];
                 f.status = 'קורא...'; renderDownloadList();
 
-                const before = readMonaco('');
-                const beforeSig = before ? before.uri + '|' + before.value.length : '';
+                const alreadySelected = f.el.getAttribute('aria-selected') === 'true' || f.el.getAttribute('aria-current') === 'true';
+                const before = alreadySelected ? null : readMonaco('');
+                const beforeSig = before ? before.uri + '|' + before.value.length + '|' + before.value.slice(0, 64) : '';
 
-                await activateFile(f, dlOverlay);
+                if (!alreadySelected) await activateFile(f, dlOverlay);
+                if (isCancelled || !dlOverlay.isConnected) return;
                 const result = await waitForContent(f.name, beforeSig, dlOverlay);
+                if (isCancelled || !dlOverlay.isConnected) return;
 
                 if (result && result.value != null) {
                     let dlName = f.name;
@@ -633,9 +646,12 @@
                 }
                 renderDownloadList();
                 await sleep(400);
+                if (isCancelled || !dlOverlay.isConnected) return;
             }
 
-            dlOverlay.style.opacity = '1';
+            isDownloading = false;
+            if (isCancelled || !dlOverlay.isConnected) return;
+            btnCancel.disabled = true; closeBtn.style.display = 'none';
             btnStart.textContent = 'הסתיים';
             setTimeout(() => { dlOverlay.remove(); }, 2000);
         };
